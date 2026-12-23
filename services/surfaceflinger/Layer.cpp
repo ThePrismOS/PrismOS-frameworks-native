@@ -453,6 +453,8 @@ void Layer::prepareGeometryCompositionState() {
             drawingState.metadata.getInt32(10000, 0) != 0;
     compositionState->prismSpatialWindowId =
             drawingState.metadata.getInt32(10001, 0);
+    compositionState->prismSpatialSlot =
+            drawingState.metadata.getInt32(10002, -1);
 
     compositionState->metadata.clear();
     const auto& supportedMetadata = mFlinger->getHwComposer().getSupportedLayerGenericMetadata();
@@ -641,6 +643,7 @@ std::optional<compositionengine::LayerFE::LayerSettings> Layer::prepareClientCom
     layerSettings.stretchEffect = getStretchEffect();
     layerSettings.prismSpatialWindow = getCompositionState()->prismSpatialWindow;
     layerSettings.prismSpatialWindowId = getCompositionState()->prismSpatialWindowId;
+    layerSettings.prismSpatialSlot = getCompositionState()->prismSpatialSlot;
     // Record the name of the layer for debugging further down the stack.
     layerSettings.name = getName();
     return layerSettings;

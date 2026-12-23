@@ -360,6 +360,10 @@ mat4 getPrismImuHeadTransform(const PrismHeadTracker& headTracker) {
         headTransform = correction * headTransform;
     }
 
+    // Fixed virtual camera eye height above the Y=0.0f floor (6DoF placeholder).
+    const float cameraY = getPrismFloatProperty("debug.prismos.camera_y", 2.5f);
+    headTransform[3][1] = cameraY;
+
     return isFinitePrismHeadTransform(headTransform)
             ? headTransform
             : mat4();
@@ -623,7 +627,13 @@ void SurfaceFlinger::binderDied(const wp<IBinder>&) {
 }
 
 void SurfaceFlinger::run() {
-    mPrismHeadTracker->setInvalidateCallback([this] { mScheduler->scheduleFrame(); });
+    mPrismHeadTracker->setInvalidateCallback([this] {
+        // Lightweight head-only dirty: schedule next VSYNC composition without
+        // invalidating 2D visible regions or layer geometry.
+        mPrismHeadDirty.store(true, std::memory_order_release);
+        mMustComposite.store(true, std::memory_order_release);
+        mScheduler->scheduleFrame();
+    });
     mPrismHeadTracker->start();
     mPrismHandTracker->start();
     mScheduler->run();
@@ -2273,7 +2283,8 @@ bool SurfaceFlinger::commit(nsecs_t frameTime, int64_t vsyncId, nsecs_t expected
     }
 
     // Composite if transactions were committed, or if requested by HWC.
-    bool mustComposite = mMustComposite.exchange(false);
+    const bool prismHeadDirty = mPrismHeadDirty.exchange(false, std::memory_order_acq_rel);
+    bool mustComposite = mMustComposite.exchange(false) || prismHeadDirty;
     {
         mFrameTimeline->setSfWakeUp(vsyncId, frameTime, Fps::fromPeriodNsecs(stats.vsyncPeriod));
 
@@ -2345,17 +2356,20 @@ void SurfaceFlinger::composite(nsecs_t frameTime, int64_t vsyncId)
         refreshArgs.outputs.push_back(display->getCompositionDisplay());
         displayIds.push_back(display->getId());
 #if defined(PRISMOS_STEREO_COMPOSITOR)
-        if (display->isPrimary() &&
+        if ((display->isPrimary() || display->isVirtual()) &&
             base::GetBoolProperty("debug.prismos.stereo", false) &&
             !base::GetBoolProperty("debug.prismos.legacy", false)) {
             compositionengine::StereoCompositionPlan plan;
             plan.enabled = true;
-            plan.displayId = display->getId();
+            // Apply to all active displays (primary panel + scrcpy virtual display).
+            plan.displayId = std::nullopt;
             refreshArgs.stereoComposition = std::move(plan);
 
             if (base::GetBoolProperty("debug.prismos.3d", false)) {
                 renderengine::PrismSceneSettings scene;
                 scene.enabled = true;
+                scene.ipd = getPrismFloatProperty("debug.prismos.ipd", scene.ipd);
+                scene.fovDegrees = getPrismFloatProperty("debug.prismos.fov", scene.fovDegrees);
                 scene.spatialWindowEnabled =
                         base::GetBoolProperty("debug.prismos.spatial_window", false);
                 // Horizontal FOV of one eye view (portrait panel: two eye viewports stacked
@@ -7402,9 +7416,11 @@ ftl::SharedFuture<FenceResult> SurfaceFlinger::renderScreenImpl(
     // Captures show a single centered view — what the wearer sees — not the stereo pair.
     // debug.prismos.capture.stereo=1 switches the capture back to the SBS pair.
     captureScene.monoView = !base::GetBoolProperty("debug.prismos.capture.stereo", false);
-    const bool sceneCapture = captureScene.enabled && display &&
-            reqWidth == static_cast<int>(display->getLayerStackSpaceRect().getWidth()) &&
-            reqHeight == static_cast<int>(display->getLayerStackSpaceRect().getHeight());
+    const bool isFullDisplayCrop = display && !regionSampling &&
+            (sourceCrop.isEmpty() ||
+             (sourceCrop.getWidth() >= display->getLayerStackSpaceRect().getWidth() * 0.9f &&
+              sourceCrop.getHeight() >= display->getLayerStackSpaceRect().getHeight() * 0.9f));
+    const bool sceneCapture = captureScene.enabled && isFullDisplayCrop;
 
     constexpr bool kUseFramebufferCache = false;
     std::future<renderengine::RenderEngineResult> renderResultFuture;

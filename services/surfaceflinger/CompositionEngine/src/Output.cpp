@@ -807,6 +807,12 @@ void Output::updateCompositionState(const compositionengine::CompositionRefreshA
             (!refreshArgs.stereoComposition->displayId ||
              refreshArgs.stereoComposition->displayId == getDisplayId());
     bool forceClientComposition = mLayerRequestingBackgroundBlur != nullptr || stereoComposition;
+    // PrismOS: ensure virtual displays (scrcpy) recompose on every prismScene / head-dirty
+    // tick without forcing mVisibleRegionsDirty on 2D layers.
+    if (refreshArgs.prismScene && refreshArgs.prismScene->enabled &&
+        android::base::GetBoolProperty("debug.prismos.scrcpy_always_update", true)) {
+        editState().dirtyRegion.orSelf(getState().layerStackSpace.getContent());
+    }
 
     for (auto* layer : getOutputLayersOrderedByZ()) {
         layer->updateCompositionState(refreshArgs.updatingGeometryThisFrame,
@@ -1333,7 +1339,8 @@ std::optional<base::unique_fd> Output::composeSurfaces(
             // path until a per-view blur surface is added to RenderEngine.
             ALOGW("PrismOS stereo disabled for output [%s] because blur "
                   "requires isolated per-eye composition", mName.c_str());
-        } else if (clientCompositionDisplay.orientation == ui::Transform::ROT_0) {
+        } else if (clientCompositionDisplay.orientation == ui::Transform::ROT_0 ||
+                   (refreshArgs.prismScene && refreshArgs.prismScene->enabled)) {
     const auto logicalClip = clientCompositionDisplay.clip;
 
     // PrismOS stereo packing for a PORTRAIT framebuffer (e.g. 1080x2248): the two eye

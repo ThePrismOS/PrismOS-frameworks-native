@@ -1234,6 +1234,9 @@ private:
 
     std::atomic_bool mMustComposite = false;
     std::atomic_bool mGeometryDirty = false;
+    // PrismOS: lightweight head-pose dirty flag — triggers next-VSYNC scene redraw
+    // without forcing mVisibleRegionsDirty on every 200Hz IMU tick.
+    std::atomic_bool mPrismHeadDirty = false;
 
     // constant members (no synchronization needed for access)
     const nsecs_t mBootTime = systemTime();

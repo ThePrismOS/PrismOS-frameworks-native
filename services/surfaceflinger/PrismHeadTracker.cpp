@@ -41,7 +41,7 @@ namespace {
 
 constexpr char kSensorServiceName[] = "sensorservice";
 constexpr char kClientName[] = "SurfaceFlinger";
-constexpr int32_t kSamplingPeriodUs = 20'000;
+constexpr int32_t kSamplingPeriodUs = 5'000;
 constexpr int kSensorFdIdent = 1;
 // PrismOS: poll timeout + staleness watchdog. SensorService can silently stop delivering on
 // a connection it keeps open (a display off/on cycle does this); a blocking pollOnce would
@@ -65,13 +65,13 @@ constexpr double kMinimumQuaternionNormSquared = 1.0e-12;
 constexpr char kMountYawKey[] = "debug.prismos.head.mount_yaw";
 constexpr char kMountPitchKey[] = "debug.prismos.head.mount_pitch";
 constexpr char kMountRollKey[] = "debug.prismos.head.mount_roll";
-constexpr char kRecenterKey[] = "debug.prismos.head.recenter";
+constexpr char kRecenterKey[] = "debug.prismos.recenter";
 constexpr char kInvertKey[] = "debug.prismos.head.invert";
 constexpr char kSmoothingKey[] = "debug.prismos.head.smoothing";
 constexpr char kDeadbandKey[] = "debug.prismos.head.deadband_deg";
-constexpr float kDefaultMountPitchDegrees = -90.0f;
-constexpr float kDefaultSmoothing = 0.4f;
-constexpr float kDefaultDeadbandDegrees = 0.2f;
+constexpr float kDefaultMountPitchDegrees = 90.0f;
+constexpr float kDefaultSmoothing = 0.85f;
+constexpr float kDefaultDeadbandDegrees = 0.04f;
 
 struct PrismQuat {
     float w;
@@ -124,18 +124,21 @@ PrismQuat quatFromAxisAngleDegrees(const float axis[3], float degrees) {
     return {std::cos(half), axis[0] * s, axis[1] * s, axis[2] * s};
 }
 
-PrismQuat quatFromMountProperties() {
+PrismQuat quatWorldFromSensorProperties() {
     const float yaw = prismFloatProperty(kMountYawKey, 0.0f);
     const float pitch = prismFloatProperty(kMountPitchKey, kDefaultMountPitchDegrees);
-    const float roll = prismFloatProperty(kMountRollKey, 0.0f);
-
     const float yAxis[3] = {0.0f, 1.0f, 0.0f};
     const float xAxis[3] = {1.0f, 0.0f, 0.0f};
-    const float zAxis[3] = {0.0f, 0.0f, 1.0f};
     return quatNormalized(quatMultiply(
-            quatMultiply(quatFromAxisAngleDegrees(yAxis, yaw),
-                         quatFromAxisAngleDegrees(xAxis, pitch)),
-            quatFromAxisAngleDegrees(zAxis, roll)));
+            quatFromAxisAngleDegrees(yAxis, yaw),
+            quatFromAxisAngleDegrees(xAxis, pitch)));
+}
+
+PrismQuat quatDeviceMountProperties() {
+    const float defaultRoll = 0.0f;
+    const float roll = prismFloatProperty(kMountRollKey, defaultRoll);
+    const float zAxis[3] = {0.0f, 0.0f, 1.0f};
+    return quatNormalized(quatFromAxisAngleDegrees(zAxis, roll));
 }
 
 uint32_t floatToBits(float value) {
@@ -291,9 +294,9 @@ void PrismHeadTracker::onGyroEvent(float wx, float wy, float wz, int64_t timesta
         const float half = angle * 0.5f;
         const float s = std::sin(half) / angle;
         const PrismQuat delta{std::cos(half), omegaX * s, omegaY * s, omegaZ * s};
-        // Device-frame rotation pre-multiplies: world = delta ⊗ fused.
+        // Device-frame angular velocity right-multiplies: R_new = R_fused * R_delta.
         const PrismQuat fused{mFused.w, mFused.x, mFused.y, mFused.z};
-        const PrismQuat multiplied = quatMultiply(delta, fused);
+        const PrismQuat multiplied = quatMultiply(fused, delta);
         const PrismQuat normalized = quatNormalized(multiplied);
         mFused = {normalized.x, normalized.y, normalized.z, normalized.w};
     }
@@ -306,40 +309,45 @@ void PrismHeadTracker::onAccelEvent(float ax, float ay, float az) {
         return;
     }
 
-    // The measured gravity direction (the device frame): the accelerometer reads the reaction
-    // force (+up when flat), so gravity points opposite the reading.
+    // Measured world +up in device frame (accelerometer measures reaction force = +up).
     const float invMagnitude = 1.0f / magnitude;
-    const float mx = -ax * invMagnitude;
-    const float my = -ay * invMagnitude;
-    const float mz = -az * invMagnitude;
+    const float ux = ax * invMagnitude;
+    const float uy = ay * invMagnitude;
+    const float uz = az * invMagnitude;
 
-    // The gravity direction in the device frame implied by the current fused orientation:
-    // the world down vector (0,0,-1) rotated by the INVERSE of the device-to-world quaternion
-    // (world -> device). For q = (w,x,y,z) the rotated (0,0,-1) is
-    // (-2(xz-wy), -2(yz+wx), 2(x^2+y^2)-1).
-    const float gx = -2.0f * (mFused.x * mFused.z - mFused.w * mFused.y);
-    const float gy = -2.0f * (mFused.y * mFused.z + mFused.w * mFused.x);
-    const float gz = 2.0f * (mFused.x * mFused.x + mFused.y * mFused.y) - 1.0f;
+    // Estimated world +up (0,0,1) rotated into device frame via q^{-1}:
+    // (2(xz - wy), 2(yz + wx), 1 - 2(x^2 + y^2)).
+    const float ex = 2.0f * (mFused.x * mFused.z - mFused.w * mFused.y);
+    const float ey = 2.0f * (mFused.y * mFused.z + mFused.w * mFused.x);
+    const float ez = 1.0f - 2.0f * (mFused.x * mFused.x + mFused.y * mFused.y);
 
-    // Tilt error: the rotation that would bring the estimated gravity onto the measured one.
-    const float crossX = gy * mz - gz * my;
-    const float crossY = gz * mx - gx * mz;
-    const float crossZ = gx * my - gy * mx;
+    // Shortest-arc device-frame rotation taking u_meas -> u_est (right-multiplied onto mFused
+    // so q_new^{-1} * (0,0,1) = delta^{-1} * u_est = u_meas).
+    const float crossX = uy * ez - uz * ey;
+    const float crossY = uz * ex - ux * ez;
+    const float crossZ = ux * ey - uy * ex;
     const float crossNorm = std::sqrt(crossX * crossX + crossY * crossY + crossZ * crossZ);
+    const float cosAngle = std::clamp(ux * ex + uy * ey + uz * ez, -1.0f, 1.0f);
     if (crossNorm < 1e-5f) {
+        if (cosAngle < 0.0f && !mAccelSeen) {
+            // 180 deg flip (device upside down on first sample): rotate 180 around X.
+            const PrismQuat flip{0.0f, 1.0f, 0.0f, 0.0f};
+            const PrismQuat fused{mFused.w, mFused.x, mFused.y, mFused.z};
+            const PrismQuat corrected = quatNormalized(quatMultiply(fused, flip));
+            mFused = {corrected.x, corrected.y, corrected.z, corrected.w};
+        }
         mAccelSeen = true;
         return;
     }
-    const float cosAngle = std::clamp(gx * mx + gy * my + gz * mz, -1.0f, 1.0f);
     const float errorAngle = std::acos(cosAngle);
-    if (errorAngle < 0.001f) {
+    if (errorAngle < 0.0005f) {
         mAccelSeen = true;
         return;
     }
 
-    // The complementary correction: a small step (2%) around the error axis, in the world
-    // frame (pre-multiplied).
-    const float factor = 0.02f;
+    // Snap 100% on first accelerometer reading so horizon is immediately exact from frame 0,
+    // then gently pull 2% per sample to eliminate gyro drift.
+    const float factor = !mAccelSeen ? 1.0f : 0.02f;
     const float axisX = crossX / crossNorm;
     const float axisY = crossY / crossNorm;
     const float axisZ = crossZ / crossNorm;
@@ -347,7 +355,7 @@ void PrismHeadTracker::onAccelEvent(float ax, float ay, float az) {
     const float s = std::sin(half);
     const PrismQuat correction{std::cos(half), axisX * s, axisY * s, axisZ * s};
     const PrismQuat fused{mFused.w, mFused.x, mFused.y, mFused.z};
-    const PrismQuat corrected = quatNormalized(quatMultiply(correction, fused));
+    const PrismQuat corrected = quatNormalized(quatMultiply(fused, correction));
     mFused = {corrected.x, corrected.y, corrected.z, corrected.w};
     mAccelSeen = true;
 }
@@ -358,24 +366,70 @@ void PrismHeadTracker::processAndPublish(float x, float y, float z, float w) {
     const PrismQuat sensor{w, x, y, z};
 
     // 1. Mounting correction: sensor identity is "device flat", the viewer mounts it rotated.
-    const PrismQuat mounted = quatMultiply(quatFromMountProperties(), sensor);
+    // Left-multiply converts Android Z-up world -> OpenGL Y-up world;
+    // right-multiply converts landscape head frame -> portrait device sensor frame.
+    const PrismQuat mounted = quatNormalized(quatMultiply(
+            quatMultiply(quatWorldFromSensorProperties(), sensor),
+            quatDeviceMountProperties()));
 
     // 2. Re-zero: capture the mounted orientation as the wearer's forward gaze. Automatic on
     // the first valid sample after start/reconnect, manual via the recenter property.
     if (android::base::GetProperty(kRecenterKey, "0") == "1") {
         mReferenceValid = false;
+        // Hand off arc anchor reset so GLESRenderEngine re-anchors after fresh yaw-zero.
+        android::base::SetProperty("debug.prismos.recenter_arc_pending", "1");
         android::base::SetProperty(kRecenterKey, "0");
     }
     if (!mReferenceValid) {
-        mReference = Quaternion{mounted.x, mounted.y, mounted.z, mounted.w};
+        // PrismOS: recenter ONLY yaw around world gravity-up (Y) so pitch and roll
+        // always remain anchored to the real horizon (never tilted to floor/ceiling).
+        const float fx = -2.0f * (mounted.x * mounted.z + mounted.w * mounted.y);
+        const float fz = -(1.0f - 2.0f * (mounted.x * mounted.x + mounted.y * mounted.y));
+        const float yawRad = (fx * fx + fz * fz > 1e-4f) ? std::atan2(-fx, -fz) : 0.0f;
+        const float halfYaw = yawRad * 0.5f;
+        mReference = Quaternion{0.0f, std::sin(halfYaw), 0.0f, std::cos(halfYaw)};
         mReferenceValid = true;
         mSmoothedValid = false;
-        ALOGI("PrismHeadTracker: recentered, zero point captured");
+        ALOGI("PrismHeadTracker: recentered yaw-only (%.1f deg), horizon gravity-locked",
+              yawRad * 180.0f / static_cast<float>(M_PI));
     }
     const PrismQuat reference{mReference.w, mReference.x, mReference.y, mReference.z};
 
     // 3. Relative orientation: head motion away from the captured forward gaze.
     PrismQuat relative = quatMultiply(quatConjugate(reference), mounted);
+    // Independent live per-axis inversion (no rebuild needed):
+    //   debug.prismos.head.invert_yaw   (default 1)
+    //   debug.prismos.head.invert_pitch (default 0)
+    //   debug.prismos.head.invert_roll  (default 1)
+    const bool invYaw = android::base::GetBoolProperty("debug.prismos.head.invert_yaw", false);
+    const bool invPitch = android::base::GetBoolProperty("debug.prismos.head.invert_pitch", true);
+    const bool invRoll = android::base::GetBoolProperty("debug.prismos.head.invert_roll", true);
+    if (invYaw || invPitch || invRoll) {
+        // Decompose relative = R_y(yaw) * R_x(pitch) * R_z(roll)
+        const float qx = relative.x, qy = relative.y, qz = relative.z, qw = relative.w;
+        const float m02 = 2.0f * (qx * qz + qw * qy);
+        const float m10 = 2.0f * (qx * qy + qw * qz);
+        const float m11 = 1.0f - 2.0f * (qx * qx + qz * qz);
+        const float m12 = 2.0f * (qy * qz - qw * qx);
+        const float m22 = 1.0f - 2.0f * (qx * qx + qy * qy);
+
+        float pitch = std::asin(std::clamp(-m12, -1.0f, 1.0f));
+        float yaw = std::atan2(m02, m22);
+        float roll = std::atan2(m10, m11);
+
+        if (invYaw) yaw = -yaw;
+        if (invPitch) pitch = -pitch;
+        if (invRoll) roll = -roll;
+
+        const float yAxis[3] = {0.0f, 1.0f, 0.0f};
+        const float xAxis[3] = {1.0f, 0.0f, 0.0f};
+        const float zAxis[3] = {0.0f, 0.0f, 1.0f};
+        const float radToDeg = 180.0f / static_cast<float>(M_PI);
+        relative = quatNormalized(quatMultiply(
+                quatMultiply(quatFromAxisAngleDegrees(yAxis, yaw * radToDeg),
+                             quatFromAxisAngleDegrees(xAxis, pitch * radToDeg)),
+                quatFromAxisAngleDegrees(zAxis, roll * radToDeg)));
+    }
     if (android::base::GetBoolProperty(kInvertKey, false)) {
         relative = quatConjugate(relative);
     }
@@ -418,10 +472,10 @@ void PrismHeadTracker::processAndPublish(float x, float y, float z, float w) {
         const PrismQuat last{mLastPublished.w, mLastPublished.x, mLastPublished.y,
                              mLastPublished.z};
         const PrismQuat current{mSmoothed.w, mSmoothed.x, mSmoothed.y, mSmoothed.z};
-        const float dot = quatDot(last, current);
-        const float angleDeg = 2.0f * std::acos(std::clamp(dot, -1.0f, 1.0f)) * 180.0f /
+        const float dot = std::abs(quatDot(last, current));
+        const float angleDeg = 2.0f * std::acos(std::clamp(dot, 0.0f, 1.0f)) * 180.0f /
                 static_cast<float>(M_PI);
-        if (angleDeg > 0.1f) {
+        if (angleDeg > 0.04f) {
             mLastPublished = mSmoothed;
             mInvalidateCallback();
         }
@@ -475,12 +529,13 @@ void PrismHeadTracker::threadMain() {
 
         SensorManager& sensorManager =
                 SensorManager::getInstanceForPackage(String16(kClientName));
-        // PrismOS: raw accelerometer + gyroscope with an in-tracker complementary filter.
-        // The fused rotation-vector sensors on this device report a frozen identity, while
-        // the raw sensors always deliver.
+        // PrismOS: prefer hardware TYPE_GAME_ROTATION_VECTOR (15, gravity-locked fusion without
+        // magnetometer jitter) at 200Hz; keep raw accel+gyro as seamless fallback if HAL stalls.
+        const Sensor* gameRvSensor =
+                sensorManager.getDefaultSensor(ASENSOR_TYPE_GAME_ROTATION_VECTOR);
         const Sensor* accelSensor = sensorManager.getDefaultSensor(ASENSOR_TYPE_ACCELEROMETER);
         const Sensor* gyroSensor = sensorManager.getDefaultSensor(ASENSOR_TYPE_GYROSCOPE);
-        if (accelSensor == nullptr || gyroSensor == nullptr) {
+        if (gameRvSensor == nullptr && (accelSensor == nullptr || gyroSensor == nullptr)) {
             invalidate();
             if (!waitForReconnect()) {
                 break;
@@ -499,10 +554,16 @@ void PrismHeadTracker::threadMain() {
             continue;
         }
 
-        const status_t enableStatus = queue->enableSensor(accelSensor, kSamplingPeriodUs);
+        bool gameRvEnabled = false;
+        if (gameRvSensor != nullptr) {
+            gameRvEnabled = (queue->enableSensor(gameRvSensor, kSamplingPeriodUs) == NO_ERROR);
+            ALOGI("PrismHeadTracker: GAME_ROTATION_VECTOR enable=%d (200Hz)", gameRvEnabled ? 1 : 0);
+        }
+        const status_t enableStatus =
+                (accelSensor != nullptr) ? queue->enableSensor(accelSensor, kSamplingPeriodUs) : NO_ERROR;
         const status_t enableGyroStatus =
-                queue->enableSensor(gyroSensor, kSamplingPeriodUs);
-        if (enableStatus != NO_ERROR || enableGyroStatus != NO_ERROR) {
+                (gyroSensor != nullptr) ? queue->enableSensor(gyroSensor, kSamplingPeriodUs) : NO_ERROR;
+        if (!gameRvEnabled && (enableStatus != NO_ERROR || enableGyroStatus != NO_ERROR)) {
             //ALOGW("Failed to enable rotation vector sensor: %d", enableStatus);
             invalidate();
             if (!waitForReconnect()) {
@@ -528,8 +589,9 @@ void PrismHeadTracker::threadMain() {
                 
         if (addFdStatus < 0) {
             //ALOGW("Failed to add sensor queue fd to looper: %d", addFdStatus);
-            queue->disableSensor(accelSensor);
-            queue->disableSensor(gyroSensor);
+            if (gameRvSensor != nullptr) queue->disableSensor(gameRvSensor);
+            if (accelSensor != nullptr) queue->disableSensor(accelSensor);
+            if (gyroSensor != nullptr) queue->disableSensor(gyroSensor);
             invalidate();
             if (!waitForReconnect()) {
                 break;
@@ -539,6 +601,7 @@ void PrismHeadTracker::threadMain() {
 
         setLooper(looper);
         bool reconnect = false;
+        bool usingGameRv = false;
         int64_t lastEventNsecs = systemTime();
         while (!mStopRequested.load(std::memory_order_acquire) && !reconnect) {
             int events = 0;
@@ -594,11 +657,28 @@ void PrismHeadTracker::threadMain() {
               event.data[2],
               event.data[3]);*/
 
-        if (event.type == ASENSOR_TYPE_GYROSCOPE) {
+        if (event.type == ASENSOR_TYPE_GAME_ROTATION_VECTOR) {
+            const float rx = event.data[0];
+            const float ry = event.data[1];
+            const float rz = event.data[2];
+            const float sq = rx * rx + ry * ry + rz * rz;
+            if (sq > 1e-5f) {
+                if (!usingGameRv) {
+                    usingGameRv = true;
+                    mReferenceValid = false; // Re-capture yaw-only zero from hardware fusion
+                    ALOGI("PrismHeadTracker: locked onto live TYPE_GAME_ROTATION_VECTOR (200Hz)");
+                    if (accelSensor != nullptr) queue->disableSensor(accelSensor);
+                    if (gyroSensor != nullptr) queue->disableSensor(gyroSensor);
+                }
+                const float rw = (sq < 1.0f) ? std::sqrt(1.0f - sq) : 0.0f;
+                processAndPublish(rx, ry, rz, rw);
+            }
+        } else if (!usingGameRv && event.type == ASENSOR_TYPE_GYROSCOPE) {
             onGyroEvent(event.data[0], event.data[1], event.data[2], event.timestamp);
-            // Publish at the gyro rate: the fusion updated mFused, run the head pipeline.
-            processAndPublish(mFused.x, mFused.y, mFused.z, mFused.w);
-        } else if (event.type == ASENSOR_TYPE_ACCELEROMETER) {
+            if (mAccelSeen) {
+                processAndPublish(mFused.x, mFused.y, mFused.z, mFused.w);
+            }
+        } else if (!usingGameRv && event.type == ASENSOR_TYPE_ACCELEROMETER) {
             onAccelEvent(event.data[0], event.data[1], event.data[2]);
         }
     }
@@ -609,8 +689,9 @@ void PrismHeadTracker::threadMain() {
 
         clearLooper(looper);
         looper->removeFd(queue->getFd());
-        queue->disableSensor(accelSensor);
-            queue->disableSensor(gyroSensor);
+        if (gameRvSensor != nullptr) queue->disableSensor(gameRvSensor);
+        if (accelSensor != nullptr) queue->disableSensor(accelSensor);
+        if (gyroSensor != nullptr) queue->disableSensor(gyroSensor);
         invalidate();
 
         if (!mStopRequested.load(std::memory_order_acquire) && !waitForReconnect()) {

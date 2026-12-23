@@ -363,7 +363,22 @@ private:
     // Placement-only state for spatial windows, keyed by window identity. It deliberately stores
     // no SurfaceControl, GraphicBuffer, EGLImage, texture name, or LayerSettings pointer.
     std::unordered_map<std::string, PrismSpatialWindowState> mPrismSpatialWindowStates;
+    struct PrismArcAnimState {
+        float angleRad = 0.0f;
+        float radius = 1.8f;
+        float y = 0.0f;
+        float openProgress = 0.0f;
+        bool initialized = false;
+    };
+    std::unordered_map<std::string, PrismArcAnimState> mPrismArcAnimStates;
+    bool mPrismArcAnchorInit = false;
+    float mPrismArcAnchorYawRad = 0.0f;
+    nsecs_t mPrismLastArcTimeNs = 0;
     uint64_t mPrismSceneFrame = 0;
+    // Last rendered primary display output buffer (shared via GraphicBuffer/EGLImage
+    // so virtual displays like scrcpy can mirror the exact primary framebuffer).
+    sp<GraphicBuffer> mPrismPrimaryDisplayBuffer;
+    GLuint mPrismMirrorTextureName = 0;
     // PrismOS spatial input: latest gaze ray cast against the spatial windows. Written by
     // the render thread inside drawPrismScene, read by getPrismGazeHit (dumpsys / input).
     // Renders the latest gaze hit (PrismOS spatial input). See RenderEngine.h.
@@ -376,6 +391,17 @@ private:
         float u = 0.5f;
         float v = 0.5f;
     };
+    struct PrismGazeRaycastResult {
+        bool valid = false;
+        std::string windowName;
+        float u = 0.5f;
+        float v = 0.5f;
+        float distance = 0.0f;
+        float worldX = 0.0f;
+        float worldY = 0.0f;
+        float worldZ = 0.0f;
+    };
+    PrismGazeRaycastResult raycastPrismGaze(const mat4& headTransform, bool requireRecentFrame) const;
     PrismGazeHit mPrismGazeHit;
     // Head->world transform of the most recent scene frame; the gaze tap re-casts against
     // it so the hit is fresh even when the display has not recomposed since.

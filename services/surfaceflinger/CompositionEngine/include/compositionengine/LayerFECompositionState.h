@@ -159,6 +159,8 @@ struct LayerFECompositionState {
     // PrismOS: stable per-activity identity (WindowManager layer metadata key 10001), used by
     // RenderEngine to key placement memory across surface recreation. Zero when absent.
     int32_t prismSpatialWindowId{0};
+    // PrismOS Step 3A: authoritative slotIndex from SpatialWindowManager (metadata 10002).
+    int32_t prismSpatialSlot{-1};
 
     /*
      * Per-frame content

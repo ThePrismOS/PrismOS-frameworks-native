@@ -180,6 +180,8 @@ struct LayerSettings {
     // PrismOS: stable per-activity window identity from layer metadata (key 10001). Zero when
     // WindowManager did not provide one; placement memory then falls back to the layer name.
     int32_t prismSpatialWindowId = 0;
+    // PrismOS Step 3A: authoritative slotIndex from SpatialWindowManager (metadata 10002).
+    int32_t prismSpatialSlot = -1;
 
     // Luminance of the white point for this layer. Used for linear dimming.
     // Individual layers will be dimmed by (whitePointNits / maxWhitePoint).
@@ -241,7 +243,8 @@ static inline bool operator==(const LayerSettings& lhs, const LayerSettings& rhs
             lhs.blurRegionTransform == rhs.blurRegionTransform &&
             lhs.stretchEffect == rhs.stretchEffect && lhs.whitePointNits == rhs.whitePointNits &&
             lhs.prismSpatialWindow == rhs.prismSpatialWindow &&
-            lhs.prismSpatialWindowId == rhs.prismSpatialWindowId;
+            lhs.prismSpatialWindowId == rhs.prismSpatialWindowId &&
+            lhs.prismSpatialSlot == rhs.prismSpatialSlot;
 }
 
 static inline void PrintTo(const Buffer& settings, ::std::ostream* os) {
