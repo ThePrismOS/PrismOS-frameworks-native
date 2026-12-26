@@ -433,6 +433,14 @@ void Layer::prepareBasicGeometryCompositionState() {
     compositionState->backgroundBlurRadius = drawingState.backgroundBlurRadius;
     compositionState->blurRegions = drawingState.blurRegions;
     compositionState->stretchEffect = getStretchEffect();
+    // PrismOS: sync spatial metadata here too so already-open activities and
+    // QuickstepLauncher become visible immediately without waiting for a full geometry pass.
+    compositionState->prismSpatialWindow =
+            drawingState.metadata.getInt32(10000, 0) != 0;
+    compositionState->prismSpatialWindowId =
+            drawingState.metadata.getInt32(10001, 0);
+    compositionState->prismSpatialSlot =
+            drawingState.metadata.getInt32(10002, -1);
 }
 
 void Layer::prepareGeometryCompositionState() {
@@ -641,9 +649,10 @@ std::optional<compositionengine::LayerFE::LayerSettings> Layer::prepareClientCom
             break;
     }
     layerSettings.stretchEffect = getStretchEffect();
-    layerSettings.prismSpatialWindow = getCompositionState()->prismSpatialWindow;
-    layerSettings.prismSpatialWindowId = getCompositionState()->prismSpatialWindowId;
-    layerSettings.prismSpatialSlot = getCompositionState()->prismSpatialSlot;
+    const auto& prismMeta = getDrawingState().metadata;
+    layerSettings.prismSpatialWindow = prismMeta.getInt32(10000, 0) != 0;
+    layerSettings.prismSpatialWindowId = prismMeta.getInt32(10001, 0);
+    layerSettings.prismSpatialSlot = prismMeta.getInt32(10002, -1);
     // Record the name of the layer for debugging further down the stack.
     layerSettings.name = getName();
     return layerSettings;

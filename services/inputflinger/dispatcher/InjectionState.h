@@ -17,7 +17,9 @@
 #ifndef _UI_INPUT_INPUTDISPATCHER_INJECTIONSTATE_H
 #define _UI_INPUT_INPUTDISPATCHER_INJECTIONSTATE_H
 
+#include <binder/IBinder.h>
 #include <stdint.h>
+#include <utils/StrongPointer.h>
 #include "InputDispatcherInterface.h"
 
 namespace android {
@@ -28,6 +30,7 @@ struct InjectionState {
     mutable int32_t refCount;
 
     std::optional<int32_t> targetUid;
+    sp<IBinder> targetWindowToken; // PrismOS direct 3D raycast target
     android::os::InputEventInjectionResult injectionResult; // initially PENDING
     bool injectionIsAsync;               // set to true if injection is not waiting for the result
     int32_t pendingForegroundDispatches; // the number of foreground dispatches in progress

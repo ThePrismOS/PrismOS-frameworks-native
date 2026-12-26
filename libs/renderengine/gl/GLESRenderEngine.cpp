@@ -29,6 +29,13 @@
 
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <android-base/properties.h>
 #include <array>
 #include <android-base/stringprintf.h>
@@ -1246,8 +1253,8 @@ std::vector<GLESRenderEngine::PrismSpatialLayer> GLESRenderEngine::resolvePrismS
                                              [](const LayerSettings& layer) {
                                                  return layer.prismSpatialWindow;
                                              });
-    // PrismOS bring-up diagnostics: once per second, report why tagged layers fail selection.
-    if (frame % 60 == 1) {
+    // PrismOS bring-up diagnostics (gated behind debug.prismos.log_windows to prevent logcat spam).
+    if ((frame % 120 == 1) && base::GetBoolProperty("debug.prismos.log_windows", false)) {
         std::string diag = "layers=" + std::to_string(layers.size()) +
                 " tagged=" + std::to_string(hasTaggedLayers);
         for (const auto& layer : layers) {
@@ -1343,7 +1350,7 @@ std::vector<GLESRenderEngine::PrismSpatialLayer> GLESRenderEngine::resolvePrismS
 
     // PrismOS Meta Quest-style cylindrical arc layout with smooth animation and fixed anchor.
     {
-        const float arcRadius = std::max(0.5f, prismFloatProperty("debug.prismos.arc.radius", 1.30f));
+        const float arcRadius = std::max(0.5f, prismFloatProperty("debug.prismos.arc.radius", 1.05f));
         const float arcHeight = prismFloatProperty("debug.prismos.arc.height", 0.0f);
         const float arcGapMeters = std::max(0.0f, prismFloatProperty("debug.prismos.arc.gap", 0.10f));
         const float arcSpeed = std::max(0.5f, prismFloatProperty("debug.prismos.arc.speed", 8.0f));
@@ -1465,7 +1472,7 @@ std::vector<GLESRenderEngine::PrismSpatialLayer> GLESRenderEngine::resolvePrismS
             if (st != mPrismSpatialWindowStates.end()) {
                 st->second.settings = entry.settings;
                 const float tabletAspect =
-                        prismFloatProperty("debug.prismos.arc.window_aspect", 0.0f);
+                        prismFloatProperty("debug.prismos.arc.window_aspect", 1.65f);
                 if (tabletAspect > 0.2f && !prismLayerNameMatches(entry.layer->name, "NavigationBar0")
                         && !prismLayerNameMatches(entry.layer->name, "StatusBar")) {
                     st->second.widthMeters = entry.settings.heightMeters * tabletAspect;
@@ -1483,7 +1490,7 @@ std::vector<GLESRenderEngine::PrismSpatialLayer> GLESRenderEngine::resolvePrismS
         // Camera eye height above Y=0.0f floor (default 1.6m from headTransform).
         const float cameraY = scene.headTransform[3][1];
         // Optional live height override for regular arc windows (meters).
-        const float arcWindowHeight = prismFloatProperty("debug.prismos.arc.window_height", 0.64f);
+        const float arcWindowHeight = prismFloatProperty("debug.prismos.arc.window_height", 0.68f);
         // Place regular windows symmetrically on the arc at eye level (cameraY + arcHeight).
         float cursorRad = mPrismArcAnchorYawRad - totalSpanRad * 0.5f;
         for (size_t k = 0; k < appIndices.size(); ++k) {
@@ -1735,7 +1742,9 @@ bool GLESRenderEngine::loadPrismRawTexture(const std::string& path, GLuint* text
 // owns them: the packed scene file / vrender commands). Paths are re-checked whenever they
 // change, so scenes can be swapped at runtime.
 bool GLESRenderEngine::ensurePrismEnvironment(const PrismSceneSettings& scene) {
-    if (!scene.envEnabled) {
+    // PrismOS: skip environment shader compilation/linking inside drawEye unless explicitly
+    // enabled — avoids Adreno QGLCLinkProgram SIGSEGV when /system/etc/prism_*.raw are absent.
+    if (!scene.envEnabled || !base::GetBoolProperty("debug.prismos.env.enable", false)) {
         return false;
     }
     if (mPrismEnvQuadProgram == 0 || mPrismEnvQuadBuffer == 0) {
@@ -2250,6 +2259,84 @@ void GLESRenderEngine::getPrismGazeHit(bool& valid, std::string& windowName, flo
     v = hit.v;
 }
 
+namespace {
+struct __attribute__((packed)) PrismTrackerPacket {
+    uint32_t magic;
+    float pos[3];
+    float palmO[3];
+    float palmD[3];
+    uint8_t handDetected;
+    uint8_t pinched;
+    uint8_t pinchEvent;
+    uint8_t pinchStrength;
+    uint32_t seq;
+};
+
+struct PrismTrackerState {
+    int fd = -1;
+    bool valid = false;
+    bool loggedFirst = false;
+    int64_t lastNs = 0;
+    int64_t lastHandNs = 0;
+    int64_t lastRetryNs = 0;
+    PrismTrackerPacket pkt{};
+};
+
+static PrismTrackerState& getPrismTrackerState() {
+    static PrismTrackerState st;
+    const int64_t nowNs = systemTime(SYSTEM_TIME_MONOTONIC);
+    if (st.fd < 0 && (nowNs - st.lastRetryNs > 2000000000LL)) {
+        st.lastRetryNs = nowNs;
+        // Abstract AF_UNIX SOCK_DGRAM avoids AID_INET requirement on surfaceflinger
+        // and eliminates collisions with Android ephemeral UDP port range (37000..50000).
+        const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd >= 0) {
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            static constexpr char kSocketName[] = "prism_tracker";
+            addr.sun_path[0] = '\0';
+            memcpy(addr.sun_path + 1, kSocketName, sizeof(kSocketName) - 1);
+            const socklen_t len = static_cast<socklen_t>(
+                    offsetof(sockaddr_un, sun_path) + 1 + (sizeof(kSocketName) - 1));
+            if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), len) == 0) {
+                st.fd = fd;
+                ALOGI("PrismOS tracker bridge listening on abstract unix @%s", kSocketName);
+            } else {
+                ALOGE("PrismOS tracker bridge bind(@%s) failed: %s", kSocketName, strerror(errno));
+                close(fd);
+            }
+        } else {
+            ALOGE("PrismOS tracker bridge socket(AF_UNIX) failed: %s", strerror(errno));
+        }
+    }
+    if (st.fd >= 0) {
+        PrismTrackerPacket tmp{};
+        ssize_t n;
+        while ((n = recv(st.fd, &tmp, sizeof(tmp), 0)) == sizeof(tmp)) {
+            if (tmp.magic == 0x5052534DU) {
+                if (!st.loggedFirst) {
+                    st.loggedFirst = true;
+                    ALOGI("PrismOS tracker bridge: first packet seq=%u pos=(%.2f,%.2f,%.2f) hand=%u",
+                          tmp.seq, tmp.pos[0], tmp.pos[1], tmp.pos[2], tmp.handDetected);
+                }
+                if (tmp.pinchEvent == 1 || tmp.pinchEvent == 2) {
+                    ALOGI("PrismOS hand: PINCH %s ray=(%.2f,%.2f,%.2f) seq=%u",
+                          tmp.pinchEvent == 1 ? "DOWN" : "UP",
+                          tmp.palmD[0], tmp.palmD[1], tmp.palmD[2], tmp.seq);
+                }
+                st.pkt = tmp;
+                st.valid = true;
+                st.lastNs = nowNs;
+                if (tmp.handDetected != 0) {
+                    st.lastHandNs = nowNs;
+                }
+            }
+        }
+    }
+    return st;
+}
+} // namespace
+
 bool GLESRenderEngine::drawPrismScene(
         const DisplaySettings& display, const PrismSceneSettings& scene,
         const std::vector<PrismSpatialLayer>& spatialLayers,
@@ -2339,8 +2426,89 @@ bool GLESRenderEngine::drawPrismScene(
                           vec4(0.0f, 0.0f, zScale, -1.0f),
                           vec4(0.0f, 0.0f, zTranslate, 0.0f));
 
+    // PrismOS: pull latest 6-DoF VIO + Horizon-OS Hand Aim Ray (@prism_tracker, non-blocking).
+    mat4 effectiveHeadTransform = scene.headTransform;
+    const PrismTrackerState& tracker = getPrismTrackerState();
+    const int64_t nowTrackerNs = systemTime(SYSTEM_TIME_MONOTONIC);
+    const bool trackerFresh = tracker.valid && (nowTrackerNs - tracker.lastNs < 500000000LL);
+    if (trackerFresh && base::GetBoolProperty("debug.prismos.6dof.enable", true)) {
+        const float dofScale = prismFloatProperty("debug.prismos.6dof.scale", 1.0f);
+        effectiveHeadTransform[3][0] += std::clamp(tracker.pkt.pos[0] * dofScale, -1.8f, 1.8f);
+        effectiveHeadTransform[3][1] += std::clamp(tracker.pkt.pos[1] * dofScale, -1.0f, 1.0f);
+        effectiveHeadTransform[3][2] += std::clamp(tracker.pkt.pos[2] * dofScale, -1.8f, 1.8f);
+    }
+
+    // Automatic 300ms fallback: if hand disappears > 300ms, seamlessly revert to Head Gaze+Tap.
+    const bool handActive = tracker.valid && (tracker.pkt.handDetected != 0) &&
+            (nowTrackerNs - tracker.lastHandNs < 300000000LL) &&
+            base::GetBoolProperty("debug.prismos.hand.ray_enable", true);
+
+    mat4 activeRayTransform = effectiveHeadTransform;
+    vec3 worldRayOrigin(effectiveHeadTransform[3][0],
+                        effectiveHeadTransform[3][1],
+                        effectiveHeadTransform[3][2]);
+    vec3 worldRayDir(-effectiveHeadTransform[2][0],
+                     -effectiveHeadTransform[2][1],
+                     -effectiveHeadTransform[2][2]);
+    {
+        const float dLen = std::sqrt(worldRayDir.x * worldRayDir.x +
+                                     worldRayDir.y * worldRayDir.y +
+                                     worldRayDir.z * worldRayDir.z);
+        if (dLen > 1e-5f) worldRayDir /= dLen;
+    }
+
+    if (handActive) {
+        // Ergonomic wrist/shoulder origin in head-local coordinates
+        const float lx = (tracker.pkt.palmO[0] - 0.5f) * 0.36f;
+        const float ly = -0.18f + (0.5f - tracker.pkt.palmO[1]) * 0.28f;
+        const float lz = -0.16f;
+        worldRayOrigin.x = effectiveHeadTransform[3][0] + effectiveHeadTransform[0][0] * lx +
+                effectiveHeadTransform[1][0] * ly + effectiveHeadTransform[2][0] * lz;
+        worldRayOrigin.y = effectiveHeadTransform[3][1] + effectiveHeadTransform[0][1] * lx +
+                effectiveHeadTransform[1][1] * ly + effectiveHeadTransform[2][1] * lz;
+        worldRayOrigin.z = effectiveHeadTransform[3][2] + effectiveHeadTransform[0][2] * lx +
+                effectiveHeadTransform[1][2] * ly + effectiveHeadTransform[2][2] * lz;
+
+        const float px = tracker.pkt.palmD[0];
+        const float py = tracker.pkt.palmD[1];
+        const float pz = tracker.pkt.palmD[2];
+        const float plen = std::sqrt(px * px + py * py + pz * pz);
+        if (plen > 1e-4f) {
+            const float dx = px / plen;
+            const float dy = py / plen;
+            const float dz = pz / plen;
+            worldRayDir.x = effectiveHeadTransform[0][0] * dx +
+                    effectiveHeadTransform[1][0] * dy + effectiveHeadTransform[2][0] * dz;
+            worldRayDir.y = effectiveHeadTransform[0][1] * dx +
+                    effectiveHeadTransform[1][1] * dy + effectiveHeadTransform[2][1] * dz;
+            worldRayDir.z = effectiveHeadTransform[0][2] * dx +
+                    effectiveHeadTransform[1][2] * dy + effectiveHeadTransform[2][2] * dz;
+            const float wLen = std::sqrt(worldRayDir.x * worldRayDir.x +
+                                         worldRayDir.y * worldRayDir.y +
+                                         worldRayDir.z * worldRayDir.z);
+            if (wLen > 1e-5f) worldRayDir /= wLen;
+        }
+        activeRayTransform[3][0] = worldRayOrigin.x;
+        activeRayTransform[3][1] = worldRayOrigin.y;
+        activeRayTransform[3][2] = worldRayOrigin.z;
+        activeRayTransform[2][0] = -worldRayDir.x;
+        activeRayTransform[2][1] = -worldRayDir.y;
+        activeRayTransform[2][2] = -worldRayDir.z;
+    }
+
+    // Single unified raycast shared by 3D cursor, hover highlight, and Pinch / Gaze+Tap clicks!
+    const PrismGazeRaycastResult activeHit =
+            raycastPrismGaze(activeRayTransform, false /* requireRecentFrame */);
+    {
+        std::lock_guard lock(mPrismGazeHit.mutex);
+        mPrismGazeHit.valid = activeHit.valid;
+        mPrismGazeHit.windowName = activeHit.windowName;
+        mPrismGazeHit.u = activeHit.u;
+        mPrismGazeHit.v = activeHit.v;
+    }
+    mPrismLastHeadTransform = activeRayTransform;
     // headTransform is head space to world space, so invert it exactly once for the view.
-    const mat4 headView = inverse(scene.headTransform);
+    const mat4 headView = inverse(effectiveHeadTransform);
     const auto drawSpatialWindow = [&](const PrismSpatialLayer& spatial, const mat4& eyeMvp) {
         const LayerSettings* layer = spatial.layer;
         if (layer == nullptr || !prismLayerIsSpatialCandidate(*layer)) {
@@ -2416,7 +2584,7 @@ bool GLESRenderEngine::drawPrismScene(
         texCoords[3] = vec2(0.0f, 0.0f);
 
         const float panelHeight = std::max(0.05f, spatial.settings.heightMeters);
-        const float tabletAspect = prismFloatProperty("debug.prismos.arc.window_aspect", 0.0f);
+        const float tabletAspect = prismFloatProperty("debug.prismos.arc.window_aspect", 1.65f);
         const bool isDock = prismLayerNameMatches(spatial.layer->name, "NavigationBar0") ||
                 prismLayerNameMatches(spatial.layer->name, "Taskbar");
         const bool isIme = prismLayerNameMatches(spatial.layer->name, "InputMethod");
@@ -2501,20 +2669,30 @@ bool GLESRenderEngine::drawPrismScene(
             glUniformMatrix4fv(mPrismSceneMvpLocation, 1, GL_FALSE, borderMvp.asArray());
             glEnableVertexAttribArray(static_cast<GLuint>(mPrismScenePositionLocation));
             glEnableVertexAttribArray(static_cast<GLuint>(mPrismSceneColorLocation));
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            static GLuint sBorderVbo = 0;
+            if (sBorderVbo == 0) {
+                glGenBuffers(1, &sBorderVbo);
+                glBindBuffer(GL_ARRAY_BUFFER, sBorderVbo);
+                glBufferData(GL_ARRAY_BUFFER, sizeof(borderVerts), borderVerts, GL_DYNAMIC_DRAW);
+            } else {
+                glBindBuffer(GL_ARRAY_BUFFER, sBorderVbo);
+                glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(borderVerts), borderVerts);
+            }
             glVertexAttribPointer(static_cast<GLuint>(mPrismScenePositionLocation), 3, GL_FLOAT,
-                                  GL_FALSE, 28, borderVerts);
+                                  GL_FALSE, 28, nullptr);
             glVertexAttribPointer(static_cast<GLuint>(mPrismSceneColorLocation), 4, GL_FLOAT,
-                                  GL_FALSE, 28, borderVerts + 3);
+                                  GL_FALSE, 28, reinterpret_cast<const void*>(12));
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glLineWidth(2.5f);
             glDrawArrays(GL_LINE_LOOP, 0, 4);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
         }
         // PrismOS bring-up diagnostics: the window draw state, once per second.
         {
             static int windowDiagCount = 0;
-            if (windowDiagCount++ % 60 == 0) {
+            if ((windowDiagCount++ % 300 == 0) &&
+                base::GetBoolProperty("debug.prismos.log_windows", false)) {
                 const GLenum drawError = glGetError();
                 const mat4& mvp = mState.projectionMatrix;
                 ALOGD("PrismOS window: '%s' err=0x%x buf=%ux%u alpha=%.2f opaque=%d "
@@ -2709,28 +2887,36 @@ bool GLESRenderEngine::drawPrismScene(
         // depth cue); sits at z=-6, behind every window and quad.
         // Subtle Quest-style dark navy/graphite vertical horizon gradient (zero texture cost).
         {
-            static const GLfloat kBgVerts[] = {
-                    -1.0f, -1.0f, 0.999f, 0.024f, 0.035f, 0.063f, 1.0f, // deep floor base
-                     1.0f, -1.0f, 0.999f, 0.024f, 0.035f, 0.063f, 1.0f,
-                    -1.0f,  0.0f, 0.999f, 0.067f, 0.102f, 0.180f, 1.0f, // soft horizon band
-                     1.0f,  0.0f, 0.999f, 0.067f, 0.102f, 0.180f, 1.0f,
-                    -1.0f,  1.0f, 0.999f, 0.027f, 0.043f, 0.078f, 1.0f, // zenith dark navy
-                     1.0f,  1.0f, 0.999f, 0.027f, 0.043f, 0.078f, 1.0f,
-            };
+            static GLuint sBgVbo = 0;
+            if (sBgVbo == 0) {
+                static const GLfloat kBgVerts[] = {
+                        -1.0f, -1.0f, 0.999f, 0.024f, 0.035f, 0.063f, 1.0f,
+                         1.0f, -1.0f, 0.999f, 0.024f, 0.035f, 0.063f, 1.0f,
+                        -1.0f,  0.0f, 0.999f, 0.067f, 0.102f, 0.180f, 1.0f,
+                         1.0f,  0.0f, 0.999f, 0.067f, 0.102f, 0.180f, 1.0f,
+                        -1.0f,  1.0f, 0.999f, 0.027f, 0.043f, 0.078f, 1.0f,
+                         1.0f,  1.0f, 0.999f, 0.027f, 0.043f, 0.078f, 1.0f,
+                };
+                glGenBuffers(1, &sBgVbo);
+                glBindBuffer(GL_ARRAY_BUFFER, sBgVbo);
+                glBufferData(GL_ARRAY_BUFFER, sizeof(kBgVerts), kBgVerts, GL_STATIC_DRAW);
+            } else {
+                glBindBuffer(GL_ARRAY_BUFFER, sBgVbo);
+            }
             const mat4 idMvp;
             glUseProgram(mPrismSceneProgram);
             glUniformMatrix4fv(mPrismSceneMvpLocation, 1, GL_FALSE, idMvp.asArray());
             glEnableVertexAttribArray(static_cast<GLuint>(mPrismScenePositionLocation));
             glEnableVertexAttribArray(static_cast<GLuint>(mPrismSceneColorLocation));
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
             glVertexAttribPointer(static_cast<GLuint>(mPrismScenePositionLocation), 3, GL_FLOAT,
-                                  GL_FALSE, 28, kBgVerts);
+                                  GL_FALSE, 28, nullptr);
             glVertexAttribPointer(static_cast<GLuint>(mPrismSceneColorLocation), 4, GL_FLOAT,
-                                  GL_FALSE, 28, kBgVerts + 3);
+                                  GL_FALSE, 28, reinterpret_cast<const void*>(12));
             glDisable(GL_DEPTH_TEST);
             glDepthMask(GL_FALSE);
             glDisable(GL_BLEND);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 6);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
             glDepthMask(GL_TRUE);
             glEnable(GL_DEPTH_TEST);
         }
@@ -2769,8 +2955,8 @@ bool GLESRenderEngine::drawPrismScene(
                 spatialWindowsDrawn->push_back(spatial->layer);
             }
         }
-        // PrismOS Gaze+Tap reticle at eye center (highlights cyan when hovering a window).
-        if (base::GetBoolProperty("debug.prismos.reticle", true)) {
+        // PrismOS Gaze+Tap reticle at eye center (auto-hidden while 3D Hand Aim Ray is active).
+        if (!handActive && base::GetBoolProperty("debug.prismos.reticle", true)) {
             bool hovering = false;
             {
                 std::lock_guard<std::mutex> gazeLock(mPrismGazeHit.mutex);
@@ -2817,27 +3003,150 @@ bool GLESRenderEngine::drawPrismScene(
             glUniformMatrix4fv(mPrismSceneMvpLocation, 1, GL_FALSE, identityMvp.asArray());
             glEnableVertexAttribArray(static_cast<GLuint>(mPrismScenePositionLocation));
             glEnableVertexAttribArray(static_cast<GLuint>(mPrismSceneColorLocation));
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            static GLuint sReticleVbo = 0;
+            constexpr GLsizeiptr kRingBytes = sizeof(ringVerts);
+            constexpr GLsizeiptr kDotBytes = sizeof(dotVerts);
+            if (sReticleVbo == 0) {
+                glGenBuffers(1, &sReticleVbo);
+                glBindBuffer(GL_ARRAY_BUFFER, sReticleVbo);
+                glBufferData(GL_ARRAY_BUFFER, kRingBytes + kDotBytes, nullptr, GL_DYNAMIC_DRAW);
+            } else {
+                glBindBuffer(GL_ARRAY_BUFFER, sReticleVbo);
+            }
+            glBufferSubData(GL_ARRAY_BUFFER, 0, kRingBytes, ringVerts);
+            glBufferSubData(GL_ARRAY_BUFFER, kRingBytes, kDotBytes, dotVerts);
             glDisable(GL_DEPTH_TEST);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glVertexAttribPointer(static_cast<GLuint>(mPrismScenePositionLocation), 3, GL_FLOAT,
-                                  GL_FALSE, 28, ringVerts);
+                                  GL_FALSE, 28, nullptr);
             glVertexAttribPointer(static_cast<GLuint>(mPrismSceneColorLocation), 4, GL_FLOAT,
-                                  GL_FALSE, 28, ringVerts + 3);
+                                  GL_FALSE, 28, reinterpret_cast<const void*>(12));
             glLineWidth(hovering ? 3.0f : 2.0f);
             glDrawArrays(GL_LINE_LOOP, 0, kRingSegs);
             glVertexAttribPointer(static_cast<GLuint>(mPrismScenePositionLocation), 3, GL_FLOAT,
-                                  GL_FALSE, 28, dotVerts);
+                                  GL_FALSE, 28, reinterpret_cast<const void*>(kRingBytes));
             glVertexAttribPointer(static_cast<GLuint>(mPrismSceneColorLocation), 4, GL_FLOAT,
-                                  GL_FALSE, 28, dotVerts + 3);
+                                  GL_FALSE, 28, reinterpret_cast<const void*>(kRingBytes + 12));
             glDrawArrays(GL_TRIANGLE_FAN, 0, 10);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
             glEnable(GL_DEPTH_TEST);
+        }
+        // PrismOS Meta Horizon-OS True 3D Stereo Aim Ray & Morphing Pinch Cursor (world-space eyeMvp!)
+        if (handActive && mPrismSceneProgram != 0) {
+            const bool isPinch = tracker.pkt.pinched != 0;
+            const float pinchT = std::max(isPinch ? 1.0f : 0.0f,
+                    static_cast<float>(tracker.pkt.pinchStrength) / 255.0f);
+            const float hitDist = activeHit.valid ? activeHit.distance : 1.15f;
+            const vec3 pStart = worldRayOrigin + worldRayDir * 0.06f;
+            const vec3 pEnd = activeHit.valid
+                    ? (vec3(activeHit.worldX, activeHit.worldY, activeHit.worldZ) - worldRayDir * 0.008f)
+                    : (worldRayOrigin + worldRayDir * hitDist);
+
+            // Orthonormal billboard basis at pEnd perpendicular to worldRayDir
+            const vec3 nrm = -worldRayDir;
+            vec3 refUp(0.0f, 1.0f, 0.0f);
+            if (std::fabs(nrm.y) > 0.92f) {
+                refUp = vec3(1.0f, 0.0f, 0.0f);
+            }
+            vec3 bx(refUp.y * nrm.z - refUp.z * nrm.y,
+                    refUp.z * nrm.x - refUp.x * nrm.z,
+                    refUp.x * nrm.y - refUp.y * nrm.x);
+            const float bxLen = std::sqrt(bx.x * bx.x + bx.y * bx.y + bx.z * bx.z);
+            if (bxLen > 1e-5f) bx /= bxLen;
+            const vec3 by(nrm.y * bx.z - nrm.z * bx.y,
+                          nrm.z * bx.x - nrm.x * bx.z,
+                          nrm.x * bx.y - nrm.y * bx.x);
+
+            const float dScale = std::clamp(hitDist, 0.55f, 2.20f);
+            const float ringR = dScale * (0.021f - 0.0085f * pinchT);
+            const float dotR = dScale * (0.0042f + 0.0040f * pinchT);
+
+            const float baseR = activeHit.valid ? 0.72f : 0.90f;
+            const float baseG = activeHit.valid ? 0.94f : 0.93f;
+            const float baseB = 1.00f;
+            const float cr = baseR + (0.18f - baseR) * pinchT;
+            const float cg = baseG + (0.98f - baseG) * pinchT;
+            const float cb = baseB + (0.72f - baseB) * pinchT;
+
+            constexpr int kRingN = 24;
+            constexpr int kDotFanN = 14; // center + 13 perimeter verts
+            constexpr int kRayN = 2;
+            GLfloat hVerts[(kRayN + kRingN + kDotFanN) * 7];
+
+            // 1) 3D Aim Ray beam (fades from wrist origin toward cursor)
+            const vec3 pRayTip = pEnd - worldRayDir * (ringR * 1.15f);
+            hVerts[0] = pStart.x; hVerts[1] = pStart.y; hVerts[2] = pStart.z;
+            hVerts[3] = cr; hVerts[4] = cg; hVerts[5] = cb; hVerts[6] = 0.06f;
+            hVerts[7] = pRayTip.x; hVerts[8] = pRayTip.y; hVerts[9] = pRayTip.z;
+            hVerts[10] = cr; hVerts[11] = cg; hVerts[12] = cb; hVerts[13] = 0.68f;
+
+            // 2) 3D Outer Ring at pEnd
+            for (int i = 0; i < kRingN; ++i) {
+                const float a = static_cast<float>(i) * (2.0f * static_cast<float>(M_PI) / kRingN);
+                const float ca = std::cos(a) * ringR;
+                const float sa = std::sin(a) * ringR;
+                const int o = (kRayN + i) * 7;
+                hVerts[o + 0] = pEnd.x + bx.x * ca + by.x * sa;
+                hVerts[o + 1] = pEnd.y + bx.y * ca + by.y * sa;
+                hVerts[o + 2] = pEnd.z + bx.z * ca + by.z * sa;
+                hVerts[o + 3] = cr;
+                hVerts[o + 4] = cg;
+                hVerts[o + 5] = cb;
+                hVerts[o + 6] = 0.94f;
+            }
+
+            // 3) 3D Inner Center Dot (triangle fan)
+            const int d0 = (kRayN + kRingN) * 7;
+            hVerts[d0 + 0] = pEnd.x; hVerts[d0 + 1] = pEnd.y; hVerts[d0 + 2] = pEnd.z;
+            hVerts[d0 + 3] = 1.0f; hVerts[d0 + 4] = 1.0f; hVerts[d0 + 5] = 1.0f;
+            hVerts[d0 + 6] = 0.96f;
+            for (int i = 0; i <= 12; ++i) {
+                const float a = static_cast<float>(i) * (2.0f * static_cast<float>(M_PI) / 12.0f);
+                const float ca = std::cos(a) * dotR;
+                const float sa = std::sin(a) * dotR;
+                const int o = (kRayN + kRingN + 1 + i) * 7;
+                hVerts[o + 0] = pEnd.x + bx.x * ca + by.x * sa;
+                hVerts[o + 1] = pEnd.y + bx.y * ca + by.y * sa;
+                hVerts[o + 2] = pEnd.z + bx.z * ca + by.z * sa;
+                hVerts[o + 3] = cr;
+                hVerts[o + 4] = cg;
+                hVerts[o + 5] = cb;
+                hVerts[o + 6] = 0.90f;
+            }
+
+            static GLuint sHandVbo = 0;
+            if (sHandVbo == 0) {
+                glGenBuffers(1, &sHandVbo);
+                glBindBuffer(GL_ARRAY_BUFFER, sHandVbo);
+                glBufferData(GL_ARRAY_BUFFER, sizeof(hVerts), hVerts, GL_DYNAMIC_DRAW);
+            } else {
+                glBindBuffer(GL_ARRAY_BUFFER, sHandVbo);
+                glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(hVerts), hVerts);
+            }
+            glUseProgram(mPrismSceneProgram);
+            glUniformMatrix4fv(mPrismSceneMvpLocation, 1, GL_FALSE, eyeMvp.asArray());
+            glEnableVertexAttribArray(static_cast<GLuint>(mPrismScenePositionLocation));
+            glEnableVertexAttribArray(static_cast<GLuint>(mPrismSceneColorLocation));
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LEQUAL);
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glVertexAttribPointer(static_cast<GLuint>(mPrismScenePositionLocation), 3, GL_FLOAT,
+                                  GL_FALSE, 28, nullptr);
+            glVertexAttribPointer(static_cast<GLuint>(mPrismSceneColorLocation), 4, GL_FLOAT,
+                                  GL_FALSE, 28, reinterpret_cast<const void*>(12));
+            glLineWidth(isPinch ? 3.5f : 2.5f);
+            glDrawArrays(GL_LINES, 0, kRayN);
+            glDrawArrays(GL_LINE_LOOP, kRayN, kRingN);
+            glDrawArrays(GL_TRIANGLE_FAN, kRayN + kRingN, kDotFanN);
+            glDepthMask(GL_TRUE);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
         }
         drawPrismMenuOverlay(static_cast<float>(viewportHeight));
     };
 
-    mPrismLastHeadTransform = scene.headTransform;
     if (monoView) {
         drawEye(0, 0, targetWidth, targetHeight, 0.0f);
     } else if (isLandscapeTarget) {
@@ -2847,17 +3156,6 @@ bool GLESRenderEngine::drawPrismScene(
     } else {
         drawEye(0, 0, targetWidth, leftHeight, -scene.ipd * 0.5f);
         drawEye(0, leftHeight, targetWidth, rightHeight, scene.ipd * 0.5f);
-    }
-
-    // PrismOS spatial input: single unified raycast shared by reticle hover & Gaze+Tap click.
-    {
-        const PrismGazeRaycastResult hit =
-                raycastPrismGaze(scene.headTransform, false /* requireRecentFrame */);
-        std::lock_guard lock(mPrismGazeHit.mutex);
-        mPrismGazeHit.valid = hit.valid;
-        mPrismGazeHit.windowName = hit.windowName;
-        mPrismGazeHit.u = hit.u;
-        mPrismGazeHit.v = hit.v;
     }
     for (const auto& spatial : spatialLayers) {
         const sp<GraphicBuffer> buffer = spatial.layer->source.buffer.buffer->getBuffer();

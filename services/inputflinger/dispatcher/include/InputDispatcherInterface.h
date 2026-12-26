@@ -81,6 +81,14 @@ public:
             android::os::InputEventInjectionSync syncMode, std::chrono::milliseconds timeout,
             uint32_t policyFlags) = 0;
 
+    // PrismOS: direct 3D raycast dispatch bypassing 2D Z-order hit-testing and occlusion checks.
+    virtual android::os::InputEventInjectionResult injectMotionEventToWindow(
+            const MotionEvent* /* event */, const sp<IBinder>& /* windowToken */,
+            android::os::InputEventInjectionSync /* syncMode */,
+            std::chrono::milliseconds /* timeout */, uint32_t /* policyFlags */) {
+        return android::os::InputEventInjectionResult::FAILED;
+    }
+
     /*
      * Check whether InputEvent actually happened by checking the signature of the event.
      *

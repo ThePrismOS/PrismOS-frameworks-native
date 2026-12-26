@@ -35,6 +35,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 namespace android {
 namespace {
@@ -43,6 +47,7 @@ constexpr char kSensorServiceName[] = "sensorservice";
 constexpr char kClientName[] = "SurfaceFlinger";
 constexpr int32_t kSamplingPeriodUs = 5'000;
 constexpr int kSensorFdIdent = 1;
+constexpr int kWakeFdIdent = 2;
 // PrismOS: poll timeout + staleness watchdog. SensorService can silently stop delivering on
 // a connection it keeps open (a display off/on cycle does this); a blocking pollOnce would
 // then hang the tracker forever with no events and no hangup. Poll on a timeout and rebuild
@@ -373,8 +378,29 @@ void PrismHeadTracker::processAndPublish(float x, float y, float z, float w) {
             quatDeviceMountProperties()));
 
     // 2. Re-zero: capture the mounted orientation as the wearer's forward gaze. Automatic on
-    // the first valid sample after start/reconnect, manual via the recenter property.
+    // the first valid sample after start/reconnect, once more after auto_recenter_ms (default
+    // 5000 ms so the headset settles), and manual via the recenter property.
+    static bool sAutoRecenterArmed = false;
+    static bool sAutoRecenterDone = false;
+    static std::chrono::steady_clock::time_point sAutoRecenterStart{};
+    const int autoRecenterMs =
+            android::base::GetIntProperty("debug.prismos.head.auto_recenter_ms", 5000);
+    if (!sAutoRecenterArmed) {
+        sAutoRecenterStart = std::chrono::steady_clock::now();
+        sAutoRecenterArmed = true;
+    } else if (!sAutoRecenterDone && autoRecenterMs > 0) {
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - sAutoRecenterStart).count();
+        if (elapsedMs >= autoRecenterMs) {
+            sAutoRecenterDone = true;
+            mReferenceValid = false;
+            android::base::SetProperty("debug.prismos.recenter_arc_pending", "1");
+            ALOGI("PrismHeadTracker: auto-recenter fired after %lld ms",
+                  static_cast<long long>(elapsedMs));
+        }
+    }
     if (android::base::GetProperty(kRecenterKey, "0") == "1") {
+        sAutoRecenterDone = true;
         mReferenceValid = false;
         // Hand off arc anchor reset so GLESRenderEngine re-anchors after fresh yaw-zero.
         android::base::SetProperty("debug.prismos.recenter_arc_pending", "1");
@@ -601,6 +627,24 @@ void PrismHeadTracker::threadMain() {
 
         setLooper(looper);
         bool reconnect = false;
+        int wakeFd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (wakeFd >= 0) {
+            sockaddr_un waddr{};
+            waddr.sun_family = AF_UNIX;
+            static constexpr char kWakeName[] = "prism_tracker_wake";
+            waddr.sun_path[0] = '\0';
+            memcpy(waddr.sun_path + 1, kWakeName, sizeof(kWakeName) - 1);
+            const socklen_t wlen = static_cast<socklen_t>(
+                    offsetof(sockaddr_un, sun_path) + 1 + (sizeof(kWakeName) - 1));
+            if (::bind(wakeFd, reinterpret_cast<sockaddr*>(&waddr), wlen) == 0) {
+                looper->addFd(wakeFd, kWakeFdIdent, ALOOPER_EVENT_INPUT, nullptr, nullptr);
+                ALOGI("PrismHeadTracker: VSYNC wakeup socket listening on @%s", kWakeName);
+            } else {
+                close(wakeFd);
+                wakeFd = -1;
+            }
+        }
+
         bool usingGameRv = false;
         int64_t lastEventNsecs = systemTime();
         while (!mStopRequested.load(std::memory_order_acquire) && !reconnect) {
@@ -625,6 +669,12 @@ void PrismHeadTracker::threadMain() {
                  (events & (ALOOPER_EVENT_ERROR | ALOOPER_EVENT_HANGUP)) != 0)) {
                 reconnect = true;
                 break;
+            }
+            if (pollResult == kWakeFdIdent && wakeFd >= 0) {
+                uint8_t drainBuf[64];
+                while (recv(wakeFd, drainBuf, sizeof(drainBuf), 0) > 0) {}
+                invalidate();
+                continue;
             }
             if (pollResult != kSensorFdIdent || (events & ALOOPER_EVENT_INPUT) == 0) {
                 continue;
@@ -688,6 +738,11 @@ void PrismHeadTracker::threadMain() {
         }
 
         clearLooper(looper);
+        if (wakeFd >= 0) {
+            looper->removeFd(wakeFd);
+            close(wakeFd);
+            wakeFd = -1;
+        }
         looper->removeFd(queue->getFd());
         if (gameRvSensor != nullptr) queue->disableSensor(gameRvSensor);
         if (accelSensor != nullptr) queue->disableSensor(accelSensor);

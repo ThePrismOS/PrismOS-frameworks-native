@@ -108,6 +108,11 @@ public:
             android::os::InputEventInjectionSync syncMode, std::chrono::milliseconds timeout,
             uint32_t policyFlags) override;
 
+    android::os::InputEventInjectionResult injectMotionEventToWindow(
+            const MotionEvent* event, const sp<IBinder>& windowToken,
+            android::os::InputEventInjectionSync syncMode, std::chrono::milliseconds timeout,
+            uint32_t policyFlags) override;
+
     std::unique_ptr<VerifiedInputEvent> verifyInputEvent(const InputEvent& event) override;
 
     void setInputWindows(
@@ -366,6 +371,11 @@ private:
             const std::vector<sp<android::gui::WindowInfoHandle>>& inputWindowHandles,
             int32_t displayId) REQUIRES(mLock);
     // Get a reference to window handles by display, return an empty vector if not found.
+    android::os::InputEventInjectionResult injectInputEventInternal(
+            const InputEvent* event, std::optional<int32_t> targetUid,
+            const sp<IBinder>& targetWindowToken,
+            android::os::InputEventInjectionSync syncMode, std::chrono::milliseconds timeout,
+            uint32_t policyFlags);
     const std::vector<sp<android::gui::WindowInfoHandle>>& getWindowHandlesLocked(
             int32_t displayId) const REQUIRES(mLock);
     sp<android::gui::WindowInfoHandle> getWindowHandleLocked(

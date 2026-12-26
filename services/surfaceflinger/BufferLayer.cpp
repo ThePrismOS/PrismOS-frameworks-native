@@ -161,6 +161,11 @@ std::optional<compositionengine::LayerFE::LayerSettings> BufferLayer::prepareCli
         // in bufferqueue, we need return LayerSettings.
         return result;
     }
+    if (CC_UNLIKELY(mBufferInfo.mBuffer == nullptr)) {
+        // PrismOS: spatial layers survive culling before their first buffer is latched;
+        // never dereference a null buffer here.
+        return std::nullopt;
+    }
     const bool blackOutLayer = (isProtected() && !targetSettings.supportsProtectedContent) ||
             ((isSecure() || isProtected()) && !targetSettings.isSecure);
     const bool bufferCanBeUsedAsHwTexture =

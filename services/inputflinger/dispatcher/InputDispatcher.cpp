@@ -2000,6 +2000,33 @@ InputEventInjectionResult InputDispatcher::findTouchedWindowTargetsLocked(
     const int32_t action = entry.action;
     const int32_t maskedAction = action & AMOTION_EVENT_ACTION_MASK;
 
+    // PrismOS: direct 3D raycast dispatch — bypass 2D Z-order hit-testing,
+    // ImageWallpaper/Caption UID restrictions, and BLOCK_UNTRUSTED occlusion checks.
+    if (entry.injectionState != nullptr && entry.injectionState->targetWindowToken != nullptr) {
+        sp<WindowInfoHandle> directWin =
+                getWindowHandleLocked(entry.injectionState->targetWindowToken, displayId);
+        if (directWin == nullptr) {
+            directWin = getWindowHandleLocked(entry.injectionState->targetWindowToken);
+        }
+        if (directWin == nullptr) {
+            ALOGW("PrismOS direct 3D input: target window token not found");
+            return InputEventInjectionResult::FAILED;
+        }
+        TouchState directTouchState;
+        directTouchState.down = (maskedAction == AMOTION_EVENT_ACTION_DOWN ||
+                                 maskedAction == AMOTION_EVENT_ACTION_MOVE ||
+                                 maskedAction == AMOTION_EVENT_ACTION_POINTER_DOWN ||
+                                 maskedAction == AMOTION_EVENT_ACTION_POINTER_UP);
+        directTouchState.deviceId = entry.deviceId;
+        directTouchState.source = entry.source;
+        directTouchState.displayId = displayId;
+        directTouchState.split = false;
+        const int32_t targetFlags = InputTarget::FLAG_FOREGROUND | InputTarget::FLAG_DISPATCH_AS_IS;
+        addWindowTargetLocked(directWin, targetFlags, BitSet32(0), inputTargets);
+        mTouchStatesByDisplay[displayId] = directTouchState;
+        return InputEventInjectionResult::SUCCEEDED;
+    }
+
     // Update the touch state as needed based on the properties of the touch event.
     InputEventInjectionResult injectionResult = InputEventInjectionResult::PENDING;
     sp<WindowInfoHandle> newHoverWindowHandle(mLastHoverWindowHandle);
@@ -4188,6 +4215,21 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
                                                             InputEventInjectionSync syncMode,
                                                             std::chrono::milliseconds timeout,
                                                             uint32_t policyFlags) {
+    return injectInputEventInternal(event, targetUid, nullptr, syncMode, timeout, policyFlags);
+}
+
+InputEventInjectionResult InputDispatcher::injectMotionEventToWindow(
+        const MotionEvent* event, const sp<IBinder>& windowToken,
+        InputEventInjectionSync syncMode, std::chrono::milliseconds timeout,
+        uint32_t policyFlags) {
+    return injectInputEventInternal(event, std::nullopt, windowToken, syncMode, timeout,
+                                    policyFlags);
+}
+
+InputEventInjectionResult InputDispatcher::injectInputEventInternal(
+        const InputEvent* event, std::optional<int32_t> targetUid,
+        const sp<IBinder>& targetWindowToken, InputEventInjectionSync syncMode,
+        std::chrono::milliseconds timeout, uint32_t policyFlags) {
     if (DEBUG_INBOUND_EVENT_DETAILS) {
         ALOGD("injectInputEvent - eventType=%d, targetUid=%s, syncMode=%d, timeout=%lld, "
               "policyFlags=0x%08x",
@@ -4338,6 +4380,7 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
     }
 
     InjectionState* injectionState = new InjectionState(targetUid);
+    injectionState->targetWindowToken = targetWindowToken;
     if (syncMode == InputEventInjectionSync::NONE) {
         injectionState->injectionIsAsync = true;
     }
