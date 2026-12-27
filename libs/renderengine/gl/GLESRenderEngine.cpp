@@ -2431,11 +2431,26 @@ bool GLESRenderEngine::drawPrismScene(
     const PrismTrackerState& tracker = getPrismTrackerState();
     const int64_t nowTrackerNs = systemTime(SYSTEM_TIME_MONOTONIC);
     const bool trackerFresh = tracker.valid && (nowTrackerNs - tracker.lastNs < 500000000LL);
+    static vec3 sSmooth6DofPos(0.0f, 0.0f, 0.0f);
+    static int64_t sLast6DofRenderNs = 0;
+    const float renderDt = (sLast6DofRenderNs > 0)
+            ? std::clamp(static_cast<float>(nowTrackerNs - sLast6DofRenderNs) * 1e-9f, 0.002f, 0.1f)
+            : 0.016f;
+    sLast6DofRenderNs = nowTrackerNs;
+    const float vsyncAlpha = 1.0f - std::exp(-22.0f * renderDt);
+
     if (trackerFresh && base::GetBoolProperty("debug.prismos.6dof.enable", true)) {
         const float dofScale = prismFloatProperty("debug.prismos.6dof.scale", 1.0f);
-        effectiveHeadTransform[3][0] += std::clamp(tracker.pkt.pos[0] * dofScale, -1.8f, 1.8f);
-        effectiveHeadTransform[3][1] += std::clamp(tracker.pkt.pos[1] * dofScale, -1.0f, 1.0f);
-        effectiveHeadTransform[3][2] += std::clamp(tracker.pkt.pos[2] * dofScale, -1.8f, 1.8f);
+        const vec3 targetPos(
+                std::clamp(tracker.pkt.pos[0] * dofScale, -1.8f, 1.8f),
+                std::clamp(tracker.pkt.pos[1] * dofScale, -1.0f, 1.0f),
+                std::clamp(tracker.pkt.pos[2] * dofScale, -1.8f, 1.8f));
+        sSmooth6DofPos += (targetPos - sSmooth6DofPos) * vsyncAlpha;
+        effectiveHeadTransform[3][0] += sSmooth6DofPos.x;
+        effectiveHeadTransform[3][1] += sSmooth6DofPos.y;
+        effectiveHeadTransform[3][2] += sSmooth6DofPos.z;
+    } else {
+        sSmooth6DofPos *= (1.0f - vsyncAlpha);
     }
 
     // Automatic 300ms fallback: if hand disappears > 300ms, seamlessly revert to Head Gaze+Tap.

@@ -673,7 +673,9 @@ void PrismHeadTracker::threadMain() {
             if (pollResult == kWakeFdIdent && wakeFd >= 0) {
                 uint8_t drainBuf[64];
                 while (recv(wakeFd, drainBuf, sizeof(drainBuf), 0) > 0) {}
-                invalidate();
+                if (mInvalidateCallback) {
+                    mInvalidateCallback();
+                }
                 continue;
             }
             if (pollResult != kSensorFdIdent || (events & ALOOPER_EVENT_INPUT) == 0) {
